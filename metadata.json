@@ -1,0 +1,6 @@
+{
+  "name": "SolRamp",
+  "description": "Zero-fee Solana onramp SDK, REST API, and direct blockchain settlement engine with multi-rail payment support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
