@@ -14,7 +14,7 @@ import type {
 } from './types';
 
 export function resolveRpcEndpoint(
-  cluster: SolanaCluster = 'devnet',
+  cluster: SolanaCluster = 'mainnet-beta',
   customRpcUrl?: string
 ): string {
   if (customRpcUrl && customRpcUrl.trim().length > 0) {
@@ -24,7 +24,7 @@ export function resolveRpcEndpoint(
 }
 
 export function createSolanaConnection(
-  cluster: SolanaCluster = 'devnet',
+  cluster: SolanaCluster = 'mainnet-beta',
   customRpcUrl?: string
 ): Connection {
   return new Connection(resolveRpcEndpoint(cluster, customRpcUrl), 'confirmed');
@@ -79,7 +79,7 @@ export function createSolanaPayUrl(params: {
 
 export function buildExplorerUrl(
   signature: string,
-  cluster: SolanaCluster = 'devnet'
+  cluster: SolanaCluster = 'mainnet-beta'
 ): string {
   const base = `https://explorer.solana.com/tx/${encodeURIComponent(signature)}`;
   return cluster === 'mainnet-beta' ? base : `${base}?cluster=${cluster}`;
@@ -87,7 +87,7 @@ export function buildExplorerUrl(
 
 export function buildAddressExplorerUrl(
   address: string,
-  cluster: SolanaCluster = 'devnet'
+  cluster: SolanaCluster = 'mainnet-beta'
 ): string {
   const base = `https://explorer.solana.com/address/${encodeURIComponent(address)}`;
   return cluster === 'mainnet-beta' ? base : `${base}?cluster=${cluster}`;
@@ -109,7 +109,7 @@ export async function getWalletBalance(
 export async function getRecentWalletTransactions(
   connection: Connection,
   address: string,
-  cluster: SolanaCluster = 'devnet',
+  cluster: SolanaCluster = 'mainnet-beta',
   limit = 10
 ): Promise<OnChainSignatureSummary[]> {
   const pubkey = new PublicKey(address.trim());

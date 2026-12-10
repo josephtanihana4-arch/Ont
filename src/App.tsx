@@ -2,24 +2,37 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
   Code2,
-  CreditCard,
   Database,
+  GitBranch,
   Landmark,
+  Layers,
   RefreshCw,
   Store,
   Webhook,
+  CreditCard,
 } from 'lucide-react';
 import type { OnrampOrder, SolanaNetworkHealth } from '@/packages/solramp-sdk/src/index';
 import { solramp } from '@/src/lib/sdkInstance';
 import { BuySolView } from '@/src/components/BuySolView';
 import { PosTerminalView } from '@/src/components/PosTerminalView';
-import { InstantOnrampView } from '@/src/components/InstantOnrampView';
+import { BuildOwnOnrampView } from '@/src/components/BuildOwnOnrampView';
+import { P2PGitHubOnrampView } from '@/src/components/P2PGitHubOnrampView';
 import { TreasuryView } from '@/src/components/TreasuryView';
 import { WebhooksComplianceView } from '@/src/components/WebhooksComplianceView';
 import { SdkExplorerView } from '@/src/components/SdkExplorerView';
 import { ApiLedgerView } from '@/src/components/ApiLedgerView';
+import { ThirdPartyOnrampView } from '@/src/components/ThirdPartyOnrampView';
 
-type ActiveTab = 'buy' | 'pos' | 'instant' | 'treasury' | 'webhooks' | 'sdk' | 'api';
+type ActiveTab =
+  | 'buy'
+  | 'third_party'
+  | 'pos'
+  | 'p2p'
+  | 'blueprint'
+  | 'treasury'
+  | 'webhooks'
+  | 'sdk'
+  | 'api';
 
 const NAV_ITEMS: Array<{
   id: ActiveTab;
@@ -30,8 +43,14 @@ const NAV_ITEMS: Array<{
   {
     id: 'buy',
     label: 'Self-Hosted Onramp',
-    breadcrumb: 'Onramp / Self-Hosted Zero-Fee & Google Pay',
+    breadcrumb: 'Onramp / Self-Hosted Mainnet & Google Pay Production',
     icon: <ArrowLeftRight className="w-4 h-4" />,
+  },
+  {
+    id: 'third_party',
+    label: 'Third-Party Onramps',
+    breadcrumb: 'Onramp / Installed Third-Party SDKs (Ramp & Onramp.money)',
+    icon: <CreditCard className="w-4 h-4" />,
   },
   {
     id: 'pos',
@@ -40,10 +59,16 @@ const NAV_ITEMS: Array<{
     icon: <Store className="w-4 h-4" />,
   },
   {
-    id: 'instant',
-    label: 'Instant Buy (Ramp)',
-    breadcrumb: 'Onramp / @ramp-network/ramp-instant-sdk',
-    icon: <CreditCard className="w-4 h-4" />,
+    id: 'p2p',
+    label: 'Free P2P Onramp',
+    breadcrumb: 'Onramp / Self-Hosted FreeP2POnrampEngine',
+    icon: <GitBranch className="w-4 h-4" />,
+  },
+  {
+    id: 'blueprint',
+    label: 'Company & OSS APIs',
+    breadcrumb: 'Lookup / No-Sales-Rep Company APIs, GitHub OSS & Self-Hosted',
+    icon: <Layers className="w-4 h-4" />,
   },
   {
     id: 'treasury',
@@ -157,7 +182,7 @@ export default function App() {
           <div className="flex items-center justify-between">
             <span>Cluster</span>
             <span className="font-mono text-slate-900">
-              {health?.cluster === 'mainnet-beta' ? 'mainnet-beta' : 'devnet'}
+              {health?.cluster === 'devnet' ? 'devnet' : 'mainnet-beta'}
             </span>
           </div>
           <div className="flex items-center justify-between">
@@ -217,9 +242,22 @@ export default function App() {
             <BuySolView
               health={health}
               activeOrder={activeOrder}
+              operatorToken={operatorToken}
               onOrderCreated={handleOrderCreated}
               onOrderUpdated={handleOrderUpdated}
+              onRefreshHealth={refreshHealthAndOrders}
               onNavigateToTreasury={() => setActiveTab('treasury')}
+              onNavigateToLookup={() => setActiveTab('blueprint')}
+              onNavigateToThirdParty={() => setActiveTab('third_party')}
+            />
+          )}
+
+          {activeTab === 'third_party' && (
+            <ThirdPartyOnrampView
+              health={health}
+              operatorToken={operatorToken}
+              onRefreshHealth={refreshHealthAndOrders}
+              onNavigateToSelfHosted={() => setActiveTab('buy')}
             />
           )}
 
@@ -235,7 +273,20 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'instant' && <InstantOnrampView />}
+          {activeTab === 'p2p' && (
+            <P2PGitHubOnrampView
+              health={health}
+              operatorToken={operatorToken}
+              onRefreshHealth={refreshHealthAndOrders}
+            />
+          )}
+
+          {activeTab === 'blueprint' && (
+            <BuildOwnOnrampView
+              health={health}
+              onNavigate={(tab) => setActiveTab(tab)}
+            />
+          )}
 
           {activeTab === 'treasury' && (
             <TreasuryView

@@ -1,17 +1,34 @@
 import type {
+  CoinbaseOnrampSessionResponse,
+  CompanyOnrampLookupResponse,
   CreateOrderInput,
+  DirectPaymentRailInput,
+  DirectPaymentRailResult,
   FiatCurrency,
+  GitHubPackageLookupResponse,
   GooglePayProcessorConfig,
   NoApplicationOnrampProvider,
   OnrampOrder,
+  OwnOnrampBlueprintStep,
+  PaymentRailId,
   PaymentRailInfo,
   PosCardAuthorizationSummary,
   QuoteResponse,
   SolRampClientConfig,
   SolanaCluster,
   SolanaNetworkHealth,
+  StripeOnrampConfig,
+  StripeOnrampSessionResponse,
+  CreateStripeSessionParams,
+  ThirdPartyOnrampLookupResponse,
   WalletInspectResult,
 } from './types';
+import {
+  GooglePayDirectSdk,
+  type GooglePayDirectPayResult,
+  type GooglePayPaymentData,
+  type GooglePayTokenVerificationResult,
+} from './googlePay';
 import {
   buildAddressExplorerUrl,
   createSolanaConnection,
@@ -32,7 +49,7 @@ export const PAYMENT_RAILS: PaymentRailInfo[] = [
     minAmount: 5,
     maxAmount: 5000,
     description:
-      'No-application Google Pay checkout (Ramp Network / Mt Pelerin) or Production Google Pay Web API if merchant credentials are set.',
+      'Self-hosted Production Google Pay Web API (ECv2 DIRECT decryption or Gateway) inside @solramp/sdk. Strictly no TEST or simulation mode.',
   },
   {
     id: 'apple_pay',
@@ -45,7 +62,7 @@ export const PAYMENT_RAILS: PaymentRailInfo[] = [
     minAmount: 5,
     maxAmount: 5000,
     description:
-      'Apple Pay biometric POS rail (Safari ApplePaySession & Ramp Apple Pay checkout).',
+      'Self-hosted Apple Pay biometric POS rail (Safari ApplePaySession & tokenized POS trace).',
   },
   {
     id: 'credit_card',
@@ -156,11 +173,13 @@ export class SolRampClient {
   private readonly apiBaseUrl: string;
   private readonly cluster: SolanaCluster;
   private readonly rpcUrl?: string;
+  readonly googlePay: GooglePayDirectSdk;
 
   constructor(config: SolRampClientConfig) {
     this.apiBaseUrl = config.apiBaseUrl.replace(/\/+$/, '');
-    this.cluster = config.cluster ?? 'devnet';
+    this.cluster = config.cluster ?? 'mainnet-beta';
     this.rpcUrl = config.rpcUrl;
+    this.googlePay = new GooglePayDirectSdk({ apiBaseUrl: this.apiBaseUrl });
   }
 
   private async request<T>(
@@ -210,18 +229,114 @@ export class SolRampClient {
     wallet?: string;
     amount?: number;
     currency?: FiatCurrency;
-    method?: 'GOOGLEPAY' | 'CARD' | 'APPLEPAY';
   }): Promise<{
     providers: NoApplicationOnrampProvider[];
+    blueprintSteps: OwnOnrampBlueprintStep[];
     industryReality: string;
   }> {
     const qs = new URLSearchParams();
     if (params?.wallet) qs.set('wallet', params.wallet);
     if (params?.amount && params.amount > 0) qs.set('amount', String(params.amount));
     if (params?.currency) qs.set('currency', params.currency);
-    if (params?.method) qs.set('method', params.method);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.request(`/api/v1/onramp-providers/no-application${suffix}`);
+  }
+
+  async lookupGitHubPaymentPackages(params?: {
+    rail?: PaymentRailId | 'solana_pay' | 'all';
+    q?: string;
+    live?: boolean;
+    searchGitHub?: boolean;
+  }): Promise<GitHubPackageLookupResponse> {
+    const qs = new URLSearchParams();
+    if (params?.rail && params.rail !== 'all') qs.set('rail', params.rail);
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    if (params?.live) qs.set('live', 'true');
+    if (params?.searchGitHub) qs.set('searchGitHub', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<GitHubPackageLookupResponse>(
+      `/api/v1/github-packages/lookup${suffix}`
+    );
+  }
+
+  async lookupCompanyOnramps(params?: {
+    wallet?: string;
+    amount?: number;
+    currency?: FiatCurrency;
+    tier?: 'all' | 'self_serve_no_sales_rep' | 'application_or_kyb_required';
+    q?: string;
+  }): Promise<CompanyOnrampLookupResponse> {
+    const qs = new URLSearchParams();
+    if (params?.wallet?.trim()) qs.set('wallet', params.wallet.trim());
+    if (params?.amount && params.amount > 0) qs.set('amount', String(params.amount));
+    if (params?.currency) qs.set('currency', params.currency);
+    if (params?.tier && params.tier !== 'all') qs.set('tier', params.tier);
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<CompanyOnrampLookupResponse>(
+      `/api/v1/company-onramps/no-application${suffix}`
+    );
+  }
+
+  async lookupThirdPartyOnramps(params?: {
+    wallet?: string;
+    amount?: number;
+    currency?: FiatCurrency;
+    q?: string;
+  }): Promise<ThirdPartyOnrampLookupResponse> {
+    const qs = new URLSearchParams();
+    if (params?.wallet?.trim()) qs.set('wallet', params.wallet.trim());
+    if (params?.amount && params.amount > 0) qs.set('amount', String(params.amount));
+    if (params?.currency) qs.set('currency', params.currency);
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<ThirdPartyOnrampLookupResponse>(
+      `/api/v1/third-party-onramps/no-application${suffix}`
+    );
+  }
+
+  async createCoinbaseOnrampSession(params: {
+    destinationAddress: string;
+    purchaseCurrency?: 'SOL' | 'USDC';
+    fiatAmount?: number;
+    fiatCurrency?: FiatCurrency;
+  }): Promise<CoinbaseOnrampSessionResponse> {
+    return this.request<CoinbaseOnrampSessionResponse>(
+      '/api/v1/company-onramps/coinbase/session',
+      {
+        method: 'POST',
+        body: JSON.stringify(params),
+      }
+    );
+  }
+
+  async getStripeConfig(): Promise<StripeOnrampConfig> {
+    return this.request<StripeOnrampConfig>('/api/v1/stripe/config');
+  }
+
+  async createStripeOnrampSession(
+    params: CreateStripeSessionParams
+  ): Promise<StripeOnrampSessionResponse> {
+    return this.request<StripeOnrampSessionResponse>(
+      '/api/v1/stripe/crypto-onramp-session',
+      {
+        method: 'POST',
+        body: JSON.stringify(params),
+      }
+    );
+  }
+
+  async verifyOrderOnChainSignature(
+    orderId: string,
+    txSignature: string
+  ): Promise<OnrampOrder> {
+    return this.request<OnrampOrder>(
+      `/api/v1/orders/${encodeURIComponent(orderId)}/verify-onchain`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ txSignature }),
+      }
+    );
   }
 
   async getQuote(params: {
@@ -336,20 +451,28 @@ export class SolRampClient {
     );
   }
 
+  async verifyGooglePayDirectToken(params: {
+    token: string;
+    tokenType?: 'DIRECT' | 'PAYMENT_GATEWAY';
+  }): Promise<GooglePayTokenVerificationResult> {
+    return this.googlePay.verifyTokenEnvelope(params);
+  }
+
+  async payWithGooglePayDirect(params: {
+    orderId?: string;
+    destinationWallet?: string;
+    fiatAmount?: number;
+    fiatCurrency?: FiatCurrency;
+    paymentMethodData: GooglePayPaymentData['paymentMethodData'];
+    autoSettle?: boolean;
+    operatorToken?: string | null;
+  }): Promise<GooglePayDirectPayResult> {
+    return this.googlePay.payDirect(params);
+  }
+
   async authorizeGooglePay(params: {
     orderId: string;
-    paymentMethodData: {
-      type: string;
-      description?: string;
-      info?: {
-        cardNetwork?: string;
-        cardDetails?: string;
-      };
-      tokenizationData: {
-        type: string;
-        token: string;
-      };
-    };
+    paymentMethodData: GooglePayPaymentData['paymentMethodData'];
   }): Promise<{
     order: OnrampOrder;
     authorization: NonNullable<OnrampOrder['googlePayAuth']>;
@@ -363,17 +486,56 @@ export class SolRampClient {
 
   async authorizePosCard(params: {
     orderId: string;
-    rail: 'apple_pay' | 'credit_card' | 'prepaid_card';
+    rail: 'apple_pay' | 'credit_card' | 'prepaid_card' | 'debit_direct';
     cardBrand: string;
     last4: string;
     terminalReference: string;
+    autoSettle?: boolean;
+    operatorToken?: string | null;
   }): Promise<{
     order: OnrampOrder;
     authorization: PosCardAuthorizationSummary;
+    settled?: boolean;
+    settlementNote?: string | null;
   }> {
+    const headers: Record<string, string> = {};
+    if (params.operatorToken) {
+      headers.Authorization = `Bearer ${params.operatorToken}`;
+    }
     return this.request('/api/v1/processors/pos-card/authorize', {
       method: 'POST',
-      body: JSON.stringify(params),
+      headers,
+      body: JSON.stringify({
+        orderId: params.orderId,
+        rail: params.rail,
+        cardBrand: params.cardBrand,
+        last4: params.last4,
+        terminalReference: params.terminalReference,
+        autoSettle: params.autoSettle,
+      }),
+    });
+  }
+
+  async submitDirectPayment(
+    input: DirectPaymentRailInput,
+    operatorToken?: string | null
+  ): Promise<DirectPaymentRailResult> {
+    const validation = validateSolanaAddress(input.destinationWallet);
+    if (!validation.valid) {
+      throw new SolRampApiError(
+        'Invalid Solana wallet address. Must be a valid Base58 public key.',
+        400,
+        'INVALID_WALLET'
+      );
+    }
+    const headers: Record<string, string> = {};
+    if (operatorToken) {
+      headers.Authorization = `Bearer ${operatorToken}`;
+    }
+    return this.request<DirectPaymentRailResult>('/api/v1/payments/direct', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(input),
     });
   }
 

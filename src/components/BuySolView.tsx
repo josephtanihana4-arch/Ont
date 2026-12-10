@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   AlertCircle,
   ArrowRight,
@@ -10,7 +11,9 @@ import {
   ExternalLink,
   Landmark,
   Loader2,
+  QrCode,
   RefreshCw,
+  Send,
   ShieldCheck,
   Smartphone,
   Users,
@@ -18,7 +21,12 @@ import {
 } from 'lucide-react';
 import {
   PAYMENT_RAILS,
+  createSolanaPayUrl,
+  isApplePayAvailable,
+  isW3CPaymentRequestAvailable,
+  launchW3CPaymentRequest,
   validateSolanaAddress,
+  type CompanyOnrampPackage,
   type FiatCurrency,
   type GooglePayProcessorConfig,
   type OnrampOrder,
@@ -30,17 +38,22 @@ import {
 import { solramp } from '@/src/lib/sdkInstance';
 import {
   buildIsReadyToPayRequest,
-  buildPaymentDataRequest,
   createGooglePaymentsClient,
   loadGooglePayScript,
 } from '@/src/lib/googlePay';
+import { RampInstantSDK } from '@ramp-network/ramp-instant-sdk';
+import { OnrampWebSDK } from '@onramp.money/onramp-web-sdk';
 
 interface BuySolViewProps {
   health: SolanaNetworkHealth | null;
   activeOrder: OnrampOrder | null;
+  operatorToken: string | null;
   onOrderCreated: (order: OnrampOrder) => void;
   onOrderUpdated: (order: OnrampOrder) => void;
+  onRefreshHealth: () => Promise<void>;
   onNavigateToTreasury: () => void;
+  onNavigateToLookup?: () => void;
+  onNavigateToThirdParty?: () => void;
 }
 
 const RAIL_ICONS: Record<PaymentRailId, React.ReactNode> = {
@@ -55,6 +68,16 @@ const RAIL_ICONS: Record<PaymentRailId, React.ReactNode> = {
   p2p_instant: <Users className="w-4 h-4" />,
 };
 
+const CARD_BRANDS_BY_RAIL: Record<
+  'apple_pay' | 'credit_card' | 'prepaid_card' | 'debit_direct',
+  string[]
+> = {
+  credit_card: ['Visa', 'Mastercard', 'Amex', 'Discover'],
+  prepaid_card: ['Prepaid Visa', 'Prepaid Mastercard', 'Reloadable Debit'],
+  debit_direct: ['Visa Debit', 'Mastercard Debit', 'Direct Debit Card'],
+  apple_pay: ['Apple Pay (Visa)', 'Apple Pay (Mastercard)', 'Apple Pay (Amex)'],
+};
+
 const PRESET_AMOUNTS = [25, 100, 500, 1000];
 
 function formatShortHash(value: string, head = 6, tail = 6): string {
@@ -65,13 +88,17 @@ function formatShortHash(value: string, head = 6, tail = 6): string {
 export const BuySolView: React.FC<BuySolViewProps> = ({
   health,
   activeOrder,
+  operatorToken,
   onOrderCreated,
   onOrderUpdated,
+  onRefreshHealth,
   onNavigateToTreasury,
+  onNavigateToLookup,
+  onNavigateToThirdParty,
 }) => {
   const [fiatCurrency, setFiatCurrency] = useState<FiatCurrency>('USD');
   const [fiatAmountStr, setFiatAmountStr] = useState<string>('100');
-  const [selectedRail, setSelectedRail] = useState<PaymentRailId>('google_pay');
+  const [selectedRail, setSelectedRail] = useState<PaymentRailId>('credit_card');
   const [destinationWallet, setDestinationWallet] = useState<string>('');
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
   const [quoteLoading, setQuoteLoading] = useState<boolean>(false);
@@ -88,11 +115,34 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
   const [submittingReceipt, setSubmittingReceipt] = useState<boolean>(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
+  // Direct on-chain Solana Pay recipient verification
+  const [solanaPayUri, setSolanaPayUri] = useState<string | null>(null);
+  const [solanaPayQr, setSolanaPayQr] = useState<string | null>(null);
+  const [directTxSig, setDirectTxSig] = useState<string>('');
+  const [verifyingOnChain, setVerifyingOnChain] = useState<boolean>(false);
+  const [onChainVerifyError, setOnChainVerifyError] = useState<string | null>(null);
+
+  // Self-serve company onramps
+  const [companyOnramps, setCompanyOnramps] = useState<CompanyOnrampPackage[]>([]);
+  const [launchingCoinbase, setLaunchingCoinbase] = useState<boolean>(false);
+  const [coinbaseSessionUrl, setCoinbaseSessionUrl] = useState<string | null>(null);
+  const [coinbaseError, setCoinbaseError] = useState<string | null>(null);
+
+  // Tokenized Card / Direct Debit / Apple Pay inline POS authorization
+  const [cardBrand, setCardBrand] = useState<string>('Visa');
+  const [cardLast4, setCardLast4] = useState<string>('');
+  const [terminalRef, setTerminalRef] = useState<string>('');
+  const [authorizingCard, setAuthorizingCard] = useState<boolean>(false);
+  const [cardAuthError, setCardAuthError] = useState<string | null>(null);
+  const [w3cRunning, setW3cRunning] = useState<boolean>(false);
+
   const [googlePayConfig, setGooglePayConfig] =
     useState<GooglePayProcessorConfig | null>(null);
   const [googlePayReady, setGooglePayReady] = useState<boolean>(false);
   const [googlePayProcessing, setGooglePayProcessing] = useState<boolean>(false);
   const [googlePayError, setGooglePayError] = useState<string | null>(null);
+  const [settlementNotice, setSettlementNotice] = useState<string | null>(null);
+  const [settlingOrder, setSettlingOrder] = useState<boolean>(false);
   const googlePayButtonRef = useRef<HTMLDivElement | null>(null);
 
   const availableRails = useMemo(
@@ -109,7 +159,12 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
   useEffect(() => {
     solramp
       .getGooglePayConfig()
-      .then((cfg) => setGooglePayConfig(cfg))
+      .then((cfg) => {
+        setGooglePayConfig(cfg);
+        if (cfg.configured) {
+          setSelectedRail((prev) => (prev === 'credit_card' ? 'google_pay' : prev));
+        }
+      })
       .catch(() => null);
   }, []);
 
@@ -200,25 +255,107 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
     return () => clearInterval(interval);
   }, [activeOrder, onOrderUpdated]);
 
+  useEffect(() => {
+    if (
+      activeOrder &&
+      (activeOrder.paymentRail === 'apple_pay' ||
+        activeOrder.paymentRail === 'credit_card' ||
+        activeOrder.paymentRail === 'prepaid_card' ||
+        activeOrder.paymentRail === 'debit_direct')
+    ) {
+      setCardBrand(CARD_BRANDS_BY_RAIL[activeOrder.paymentRail][0]);
+      setTerminalRef(`AUTH-${activeOrder.referenceCode}`);
+      setCardAuthError(null);
+    }
+  }, [activeOrder?.id, activeOrder?.paymentRail, activeOrder?.referenceCode]);
+
+  // Build real @solana/pay QR code & fetch self-serve company onramp options for the active order recipient
+  useEffect(() => {
+    const targetWallet =
+      activeOrder?.destinationWallet ||
+      (localValidation.valid ? destinationWallet.trim() : '');
+    const targetAmountSol = activeOrder ? activeOrder.solAmount : quote?.solAmount;
+    const targetFiat = activeOrder ? activeOrder.fiatAmount : parsedAmount;
+    const targetCurrency = activeOrder ? activeOrder.fiatCurrency : fiatCurrency;
+
+    setCoinbaseSessionUrl(null);
+    setCoinbaseError(null);
+
+    if (!targetWallet) {
+      setSolanaPayUri(null);
+      setSolanaPayQr(null);
+    } else {
+      try {
+        const uri = createSolanaPayUrl({
+          recipient: targetWallet,
+          amountSol: targetAmountSol,
+          label: 'SolRamp Person Payment',
+          message: activeOrder
+            ? `Pay recipient (${activeOrder.referenceCode})`
+            : 'Solana Person Onramp Payment',
+          memo: activeOrder?.referenceCode,
+        });
+        setSolanaPayUri(uri);
+        QRCode.toDataURL(uri, {
+          width: 156,
+          margin: 1,
+          color: { dark: '#0f172a', light: '#ffffff' },
+        })
+          .then((url) => setSolanaPayQr(url))
+          .catch(() => setSolanaPayQr(null));
+      } catch {
+        setSolanaPayUri(null);
+        setSolanaPayQr(null);
+      }
+    }
+
+    let cancelled = false;
+    solramp
+      .lookupCompanyOnramps({
+        wallet: targetWallet || undefined,
+        amount: Number.isFinite(targetFiat) && targetFiat > 0 ? targetFiat : undefined,
+        currency: targetCurrency,
+        tier: 'self_serve_no_sales_rep',
+      })
+      .then((res) => {
+        if (!cancelled) setCompanyOnramps(res.packages);
+      })
+      .catch(() => null);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeOrder,
+    destinationWallet,
+    localValidation.valid,
+    quote?.solAmount,
+    parsedAmount,
+    fiatCurrency,
+  ]);
+
   const handleGooglePayClick = useCallback(async () => {
     if (!activeOrder || !googlePayConfig?.configured) return;
     setGooglePayError(null);
+    setSettlementNotice(null);
     setGooglePayProcessing(true);
     try {
-      await loadGooglePayScript();
-      const client = createGooglePaymentsClient();
-      const req = buildPaymentDataRequest({
+      const result = await solramp.googlePay.executeSheetAndPay({
         config: googlePayConfig,
-        totalPrice: activeOrder.fiatAmount.toFixed(2),
-        currencyCode: activeOrder.fiatCurrency,
-        referenceCode: activeOrder.referenceCode,
-      });
-      const paymentData = await client.loadPaymentData(req);
-      const result = await solramp.authorizeGooglePay({
         orderId: activeOrder.id,
-        paymentMethodData: paymentData.paymentMethodData,
+        fiatAmount: activeOrder.fiatAmount,
+        fiatCurrency: activeOrder.fiatCurrency,
+        referenceCode: activeOrder.referenceCode,
+        autoSettle: true,
+        operatorToken,
       });
       onOrderUpdated(result.order);
+      if (result.settlementNote) {
+        setSettlementNotice(result.settlementNote);
+      }
+      if (result.settled) {
+        await onRefreshHealth();
+      }
     } catch (err) {
       const msg =
         err && typeof err === 'object' && 'statusMessage' in err
@@ -232,7 +369,7 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
     } finally {
       setGooglePayProcessing(false);
     }
-  }, [activeOrder, googlePayConfig, onOrderUpdated]);
+  }, [activeOrder, googlePayConfig, operatorToken, onOrderUpdated, onRefreshHealth]);
 
   // Mount native Google Pay PRODUCTION button only when PRODUCTION merchant credentials are configured
   useEffect(() => {
@@ -341,6 +478,92 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
     }
   };
 
+  const handleAuthorizeInlineCard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeOrder) return;
+    if (
+      activeOrder.paymentRail !== 'apple_pay' &&
+      activeOrder.paymentRail !== 'credit_card' &&
+      activeOrder.paymentRail !== 'prepaid_card' &&
+      activeOrder.paymentRail !== 'debit_direct'
+    ) {
+      return;
+    }
+    setCardAuthError(null);
+    setSettlementNotice(null);
+    setAuthorizingCard(true);
+    try {
+      const res = await solramp.authorizePosCard({
+        orderId: activeOrder.id,
+        rail: activeOrder.paymentRail,
+        cardBrand,
+        last4: cardLast4.trim(),
+        terminalReference: terminalRef.trim(),
+        autoSettle: Boolean(operatorToken),
+        operatorToken,
+      });
+      onOrderUpdated(res.order);
+      if (res.settlementNote) setSettlementNotice(res.settlementNote);
+      if (res.settled) await onRefreshHealth();
+    } catch (err) {
+      setCardAuthError(
+        err instanceof Error ? err.message : 'Card authorization failed.'
+      );
+    } finally {
+      setAuthorizingCard(false);
+    }
+  };
+
+  const handleLaunchAppleOrW3CSheet = async () => {
+    if (!activeOrder) return;
+    setCardAuthError(null);
+    setW3cRunning(true);
+    try {
+      const res = await launchW3CPaymentRequest({
+        label: `SolRamp ${activeOrder.solAmount.toFixed(6)} SOL`,
+        amount: activeOrder.fiatAmount.toFixed(2),
+        currency: activeOrder.fiatCurrency,
+      });
+      const auth = await solramp.authorizePosCard({
+        orderId: activeOrder.id,
+        rail: 'apple_pay',
+        cardBrand: res.methodName.includes('apple') ? 'Apple Pay' : 'Browser Wallet',
+        last4: cardLast4.trim().length === 4 ? cardLast4.trim() : '0000',
+        terminalReference: `W3C-${res.requestId.slice(0, 24)}`,
+        autoSettle: Boolean(operatorToken),
+        operatorToken,
+      });
+      onOrderUpdated(auth.order);
+      if (auth.settled) await onRefreshHealth();
+    } catch (err) {
+      setCardAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Browser payment sheet unavailable.'
+      );
+    } finally {
+      setW3cRunning(false);
+    }
+  };
+
+  const handleSettleDirectFromBuy = async () => {
+    if (!activeOrder || !operatorToken) return;
+    setSettlingOrder(true);
+    setOrderError(null);
+    setSettlementNotice(null);
+    try {
+      const settled = await solramp.settleOrder(activeOrder.id, operatorToken);
+      onOrderUpdated(settled);
+      await onRefreshHealth();
+    } catch (err) {
+      setOrderError(
+        err instanceof Error ? err.message : 'On-chain SOL transfer failed.'
+      );
+    } finally {
+      setSettlingOrder(false);
+    }
+  };
+
   const refreshActiveOrder = async () => {
     if (!activeOrder) return;
     try {
@@ -351,6 +574,58 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
     }
   };
 
+  const handleVerifyOnChainTx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeOrder) return;
+    setOnChainVerifyError(null);
+    setVerifyingOnChain(true);
+    try {
+      const verified = await solramp.verifyOrderOnChainSignature(
+        activeOrder.id,
+        directTxSig.trim()
+      );
+      onOrderUpdated(verified);
+      setDirectTxSig('');
+      await onRefreshHealth();
+    } catch (err) {
+      setOnChainVerifyError(
+        err instanceof Error ? err.message : 'Unable to verify Solana transaction signature.'
+      );
+    } finally {
+      setVerifyingOnChain(false);
+    }
+  };
+
+  const handleCreateCoinbaseSessionForOrder = async () => {
+    const targetWallet =
+      activeOrder?.destinationWallet ||
+      (localValidation.valid ? destinationWallet.trim() : '');
+    if (!targetWallet) return;
+    setCoinbaseError(null);
+    setLaunchingCoinbase(true);
+    try {
+      const session = await solramp.createCoinbaseOnrampSession({
+        destinationAddress: targetWallet,
+        purchaseCurrency: 'SOL',
+        fiatAmount: activeOrder ? activeOrder.fiatAmount : parsedAmount,
+        fiatCurrency: activeOrder ? activeOrder.fiatCurrency : fiatCurrency,
+      });
+      setCoinbaseSessionUrl(session.sessionUrl);
+    } catch (err) {
+      setCoinbaseError(
+        err instanceof Error ? err.message : 'Coinbase CDP credentials not configured in .env yet.'
+      );
+    } finally {
+      setLaunchingCoinbase(false);
+    }
+  };
+
+  const activeIsCardOrApplePay =
+    activeOrder?.paymentRail === 'apple_pay' ||
+    activeOrder?.paymentRail === 'credit_card' ||
+    activeOrder?.paymentRail === 'prepaid_card' ||
+    activeOrder?.paymentRail === 'debit_direct';
+
   const currentRailInfo = PAYMENT_RAILS.find((r) => r.id === selectedRail)!;
 
   return (
@@ -360,10 +635,10 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
         <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
-              Buy Solana Directly
+              Pay Any Person on Solana
             </h2>
             <p className="text-sm text-slate-600 mt-0.5">
-              Zero platform fee · Zero FX spread · Direct on-chain SOL delivery
+              Zero platform fee · Direct on-chain SOL delivery or self-serve company checkout
             </p>
           </div>
 
@@ -532,7 +807,7 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
                 htmlFor="wallet-address-input"
                 className="text-sm font-medium text-slate-800"
               >
-                Destination Solana Wallet Address
+                Recipient Person Solana Wallet Address
               </label>
               {health?.treasuryPublicKey && (
                 <span className="text-xs text-slate-500">
@@ -547,7 +822,7 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
                 type="text"
                 value={destinationWallet}
                 onChange={(e) => setDestinationWallet(e.target.value)}
-                placeholder="Paste Phantom, Solflare, or Backpack Solana public key..."
+                placeholder="Paste recipient person's Phantom, Solflare, or Backpack public key..."
                 className="w-full h-11 pl-10 pr-4 rounded-lg border border-slate-300 bg-white text-slate-900 font-mono text-sm focus:outline-none focus:ring-2 focus:ring-teal-600 focus:border-teal-600"
               />
             </div>
@@ -766,35 +1041,22 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
                     <>
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-slate-900">
-                          No-Application Google Pay Checkout
+                          Google Pay Merchant ID Setup
                         </span>
-                        <span className="text-xs font-mono text-teal-700">
-                          No Merchant KYB Needed
+                        <span className="text-xs font-mono text-teal-700 font-medium">
+                          Use Card, Bank or @solana/pay Now
                         </span>
                       </div>
                       <p className="text-xs text-slate-600 leading-relaxed">
-                        Test Google Pay is disabled. Pay directly with real Google Pay using a merchant-of-record consumer checkout (no merchant application required):
+                        To render the native Google Pay sheet, add <code className="font-mono">GOOGLE_PAY_ENVIRONMENT=PRODUCTION</code> and <code className="font-mono">GOOGLE_PAY_MERCHANT_ID</code> in server Secrets. Or pay this recipient immediately via <code className="font-mono">@solana/pay</code> below, Coinbase CDP Onramp, or Credit Card / Bank Transfer on the left.
                       </p>
-                      <div className="space-y-2">
-                        <a
-                          href={`https://app.rampnetwork.com/?defaultAsset=SOLANA_SOL&swapAsset=SOLANA_SOL&fiatCurrency=${activeOrder.fiatCurrency}&fiatValue=${activeOrder.fiatAmount.toFixed(2)}&userAddress=${encodeURIComponent(activeOrder.destinationWallet)}&paymentMethodType=GOOGLEPAY`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="w-full h-10 px-4 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium flex items-center justify-center gap-2"
-                        >
-                          Buy SOL with Google Pay via Ramp Network
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                        <a
-                          href={`https://widget.mtpelerin.com/?net=solana_mainnet&bdc=SOL&bsc=${activeOrder.fiatCurrency}&bsa=${activeOrder.fiatAmount.toFixed(2)}&addr=${encodeURIComponent(activeOrder.destinationWallet)}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="w-full h-10 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-medium flex items-center justify-center gap-2"
-                        >
-                          Buy SOL via Mt Pelerin Direct Link
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedRail('credit_card')}
+                        className="h-8 px-3 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium"
+                      >
+                        Switch Default Rail to Credit Card
+                      </button>
                     </>
                   )}
                 </div>
@@ -856,9 +1118,133 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
               </div>
             )}
 
-            {/* Bank / Card Payment Instructions (non-Google Pay or fallback) */}
+            {/* Tokenized Card / Direct Debit / Apple Pay Inline Checkout */}
+            {activeIsCardOrApplePay && activeOrder.status === 'awaiting_payment' && (
+              <form
+                onSubmit={handleAuthorizeInlineCard}
+                className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-900">
+                    {activeOrder.paymentRail === 'apple_pay'
+                      ? 'Apple Pay & W3C Wallet Authorization'
+                      : `${activeOrder.paymentInstructions.railName} Authorization`}
+                  </span>
+                  {activeOrder.paymentRail === 'apple_pay' && (
+                    <span className="text-[11px] font-mono text-slate-600">
+                      {isApplePayAvailable()
+                        ? 'ApplePaySession Ready'
+                        : isW3CPaymentRequestAvailable()
+                          ? 'W3C PaymentRequest Ready'
+                          : 'POS Trace'}
+                    </span>
+                  )}
+                </div>
+
+                {activeOrder.paymentRail === 'apple_pay' && (
+                  <button
+                    type="button"
+                    onClick={handleLaunchAppleOrW3CSheet}
+                    disabled={w3cRunning}
+                    className="w-full h-10 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center justify-center gap-2"
+                  >
+                    {w3cRunning ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Opening Apple Pay / W3C Sheet...
+                      </>
+                    ) : (
+                      'Launch Native Apple Pay / W3C Payment Sheet'
+                    )}
+                  </button>
+                )}
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Card Network
+                    </label>
+                    <select
+                      value={cardBrand}
+                      onChange={(e) => setCardBrand(e.target.value)}
+                      className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+                    >
+                      {CARD_BRANDS_BY_RAIL[
+                        activeOrder.paymentRail as
+                          | 'apple_pay'
+                          | 'credit_card'
+                          | 'prepaid_card'
+                          | 'debit_direct'
+                      ].map((brand) => (
+                        <option key={brand} value={brand}>
+                          {brand}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Card Last 4 Digits
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      pattern="\d{4}"
+                      required
+                      value={cardLast4}
+                      onChange={(e) =>
+                        setCardLast4(e.target.value.replace(/\D/g, '').slice(0, 4))
+                      }
+                      placeholder="4242"
+                      className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-900"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Processor Approval / 3DS Trace Code
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    value={terminalRef}
+                    onChange={(e) => setTerminalRef(e.target.value)}
+                    placeholder={`AUTH-${activeOrder.referenceCode}`}
+                    className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-900"
+                  />
+                </div>
+
+                {cardAuthError && (
+                  <p className="text-xs text-red-600 flex items-start gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{cardAuthError}</span>
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authorizingCard}
+                  className="w-full h-10 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center justify-center gap-2"
+                >
+                  {authorizingCard ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Authorizing Card Payment...
+                    </>
+                  ) : (
+                    'Authorize Tokenized Card Payment'
+                  )}
+                </button>
+              </form>
+            )}
+
+            {/* Bank / Wire / P2P Payment Instructions */}
             {activeOrder.status !== 'settled' &&
-              activeOrder.paymentRail !== 'google_pay' && (
+              activeOrder.paymentRail !== 'google_pay' &&
+              !activeIsCardOrApplePay && (
                 <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-slate-900">
@@ -897,8 +1283,8 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
                 </div>
               )}
 
-            {/* Buyer Confirms Payment Reference */}
-            {activeOrder.status === 'awaiting_payment' && (
+            {/* Buyer Confirms Bank / Wire / P2P Reference */}
+            {activeOrder.status === 'awaiting_payment' && !activeIsCardOrApplePay && (
               <form onSubmit={handleConfirmPayment} className="space-y-3">
                 <label
                   htmlFor="receipt-ref-input"
@@ -906,7 +1292,7 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
                 >
                   {activeOrder.paymentRail === 'google_pay'
                     ? 'Or Submit Manual Processor Trace Reference'
-                    : 'Submit Payment Trace / Receipt Reference'}
+                    : 'Submit Payment Trace / Bank Receipt Reference'}
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -941,20 +1327,41 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
                         : 'Payment Authorized — Ready for Webhook or Treasury Settlement'}
                     </p>
                     <p className="text-xs text-slate-600 leading-relaxed">
-                      {activeOrder.errorMessage
-                        ? activeOrder.errorMessage
-                        : `Receipt "${activeOrder.buyerPaymentReceipt}" recorded. Dispatch a signed confirmation webhook or settle directly from Treasury.`}
+                      {activeOrder.errorMessage ||
+                        settlementNotice ||
+                        `Receipt "${activeOrder.buyerPaymentReceipt}" recorded. Settle directly from Treasury or dispatch a signed confirmation webhook.`}
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={onNavigateToTreasury}
-                  className="w-full h-10 px-4 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
-                >
-                  Open Treasury &amp; Settle On-Chain
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
+                {operatorToken ? (
+                  <button
+                    type="button"
+                    onClick={handleSettleDirectFromBuy}
+                    disabled={settlingOrder || !health?.treasuryConfigured}
+                    className="w-full h-10 px-4 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-xs font-medium transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                  >
+                    {settlingOrder ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Sending SOL On-Chain...
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-3.5 h-3.5" />
+                        Settle On-Chain Now ({activeOrder.solAmount.toFixed(6)} SOL)
+                      </>
+                    )}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onNavigateToTreasury}
+                    className="w-full h-10 px-4 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                  >
+                    Open Treasury &amp; Settle On-Chain
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             )}
 
@@ -998,6 +1405,174 @@ export const BuySolView: React.FC<BuySolViewProps> = ({
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 )}
+              </div>
+            )}
+
+            {/* Direct @solana/pay Person Payment & Self-Serve Company Onramp Checkout */}
+            {activeOrder.status !== 'settled' && (
+              <div className="p-4 rounded-lg border border-slate-200 bg-white space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                    <QrCode className="w-3.5 h-3.5 text-teal-700" />
+                    Pay Person Directly On-Chain (@solana/pay)
+                  </span>
+                  <span className="text-[11px] font-mono text-teal-700">
+                    Zero KYB
+                  </span>
+                </div>
+
+                {solanaPayQr && solanaPayUri && (
+                  <div className="flex items-center gap-3">
+                    <img
+                      src={solanaPayQr}
+                      alt="Recipient Solana Pay QR"
+                      className="w-24 h-24 rounded-lg border border-slate-200 shrink-0"
+                    />
+                    <div className="space-y-1.5 min-w-0">
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Scan with Phantom, Solflare, or Backpack to pay{' '}
+                        <span className="font-mono text-slate-900">
+                          {activeOrder.solAmount.toFixed(6)} SOL
+                        </span>{' '}
+                        directly to this recipient.
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <a
+                          href={solanaPayUri}
+                          className="h-7 px-2.5 rounded bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-medium inline-flex items-center gap-1"
+                        >
+                          Open Wallet App
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => handleCopy('Solana Pay URI', solanaPayUri)}
+                          className="h-7 px-2.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-[11px] font-medium"
+                        >
+                          Copy URI
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <form onSubmit={handleVerifyOnChainTx} className="space-y-2 pt-2 border-t border-slate-100">
+                  <label className="block text-[11px] font-medium text-slate-700">
+                    Verify Real On-Chain Signature (Marks Order Settled via RPC)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={directTxSig}
+                      onChange={(e) => setDirectTxSig(e.target.value)}
+                      placeholder="Paste Base58 Solana tx signature..."
+                      className="flex-1 h-9 px-2.5 rounded-lg border border-slate-300 text-xs font-mono text-slate-900"
+                    />
+                    <button
+                      type="submit"
+                      disabled={verifyingOnChain || directTxSig.trim().length < 32}
+                      className="h-9 px-3 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 disabled:text-slate-500 text-white text-xs font-medium whitespace-nowrap"
+                    >
+                      {verifyingOnChain ? 'Checking...' : 'Verify Tx'}
+                    </button>
+                  </div>
+                  {onChainVerifyError && (
+                    <p className="text-[11px] text-red-600">{onChainVerifyError}</p>
+                  )}
+                </form>
+
+                {/* Installed Third-Party Onramps (No Application / No Sales Rep) */}
+                <div className="pt-2 border-t border-slate-100 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-slate-900">
+                      Installed Third-Party Onramps (Pay Recipient Now)
+                    </span>
+                    {onNavigateToThirdParty && (
+                      <button
+                        type="button"
+                        onClick={onNavigateToThirdParty}
+                        className="text-[11px] font-medium text-teal-700 hover:text-teal-800"
+                      >
+                        Third-Party Desk →
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetWallet =
+                          activeOrder.destinationWallet || destinationWallet.trim();
+                        try {
+                          const widget = new RampInstantSDK({
+                            hostAppName: 'SolRamp',
+                            hostApiKey: '',
+                            url: 'https://app.ramp.network',
+                            hostLogoUrl:
+                              'https://raw.githubusercontent.com/solana-labs/token-list/main/assets/mainnet/So11111111111111111111111111111111111111112/logo.png',
+                            swapAsset: 'SOLANA_SOL',
+                            userAddress: targetWallet,
+                            fiatCurrency: activeOrder.fiatCurrency,
+                            fiatValue: String(activeOrder.fiatAmount),
+                          });
+                          widget.show();
+                        } catch (err) {
+                          setOrderError(
+                            err instanceof Error ? err.message : 'Unable to launch Ramp Network SDK.'
+                          );
+                        }
+                      }}
+                      className="h-8 px-3 rounded-md bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      Run Ramp Network SDK (Installed)
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const targetWallet =
+                          activeOrder.destinationWallet || destinationWallet.trim();
+                        try {
+                          const sdk = new OnrampWebSDK({
+                            appId: 1,
+                            walletAddress: targetWallet,
+                            coinCode: 'SOL',
+                            network: 'solana',
+                            fiatAmount: activeOrder.fiatAmount,
+                          });
+                          await sdk.show();
+                        } catch (err) {
+                          setOrderError(
+                            err instanceof Error ? err.message : 'Unable to launch Onramp.money SDK.'
+                          );
+                        }
+                      }}
+                      className="h-8 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      Run Onramp.money SDK (Installed)
+                    </button>
+
+                    <a
+                      href={`https://buy.onramper.com?apiKey=pk_prod_01HETEQF46GSK6BS5JWKDF31BT&defaultCrypto=SOL&wallets=SOL:${activeOrder.destinationWallet}&networkWallets=SOLANA:${activeOrder.destinationWallet}&defaultFiat=${activeOrder.fiatCurrency}&defaultAmount=${activeOrder.fiatAmount}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="h-8 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-xs font-medium inline-flex items-center gap-1"
+                    >
+                      Pay via Onramper
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+
+                    <a
+                      href={`https://changenow.io/exchange?from=${activeOrder.fiatCurrency.toLowerCase()}&to=sol&amount=${activeOrder.fiatAmount}&recipientAddress=${activeOrder.destinationWallet}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="h-8 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-xs font-medium inline-flex items-center gap-1"
+                    >
+                      Pay via ChangeNOW
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                </div>
               </div>
             )}
           </div>

@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
@@ -12,8 +15,9 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "@google-pay/button-react": "^4.1.0",
     "@google/genai": "^2.4.0",
-    "@ramp-network/ramp-instant-sdk": "^6.2.0",
+    "@onramp.money/onramp-web-sdk": "^2.0.2",
     "@solana/pay": "^1.2.0",
     "@solana/web3.js": "^3.2.1",
     "@tailwindcss/vite": "^4.3.3",
@@ -22,11 +26,14 @@
     "bs58": "^6.0.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "iso20022.js": "^0.3.0",
+    "iso_8583": "^2.6.7",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "qrcode": "^1.5.4",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "sepa": "^3.1.0",
     "vite": "^8.3.0"
   },
   "devDependencies": {

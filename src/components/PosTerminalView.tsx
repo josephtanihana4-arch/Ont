@@ -19,6 +19,9 @@ import {
 import {
   PAYMENT_RAILS,
   createSolanaPayUrl,
+  isApplePayAvailable,
+  isW3CPaymentRequestAvailable,
+  launchW3CPaymentRequest,
   validateSolanaAddress,
   type FiatCurrency,
   type GooglePayProcessorConfig,
@@ -31,7 +34,6 @@ import {
 import { solramp } from '@/src/lib/sdkInstance';
 import {
   buildIsReadyToPayRequest,
-  buildPaymentDataRequest,
   createGooglePaymentsClient,
   loadGooglePayScript,
 } from '@/src/lib/googlePay';
@@ -47,50 +49,60 @@ interface PosTerminalViewProps {
   onNavigateToTreasury: () => void;
 }
 
-type PosTenderRail = 'google_pay' | 'credit_card' | 'prepaid_card' | 'apple_pay';
+type PosTenderRail =
+  | 'google_pay'
+  | 'credit_card'
+  | 'prepaid_card'
+  | 'debit_direct'
+  | 'apple_pay';
 
 const POS_TENDER_META: Array<{
   id: PosTenderRail;
   label: string;
   subtitle: string;
-  rampMethod: 'GOOGLEPAY' | 'CARD' | 'APPLEPAY';
   icon: React.ReactNode;
 }> = [
   {
     id: 'google_pay',
     label: 'Google Pay',
-    subtitle: 'pay.js ECv2 / Ramp Google Pay',
-    rampMethod: 'GOOGLEPAY',
+    subtitle: 'pay.js PRODUCTION ECv2 Direct',
     icon: <Smartphone className="w-4 h-4" />,
   },
   {
     id: 'credit_card',
     label: 'Credit Card',
     subtitle: 'Visa, Mastercard, Amex, Discover',
-    rampMethod: 'CARD',
     icon: <CreditCard className="w-4 h-4" />,
   },
   {
     id: 'prepaid_card',
     label: 'Prepaid Card',
     subtitle: 'Prepaid Visa / Mastercard POS',
-    rampMethod: 'CARD',
+    icon: <CreditCard className="w-4 h-4" />,
+  },
+  {
+    id: 'debit_direct',
+    label: 'Direct Debit',
+    subtitle: 'Visa / Mastercard Direct Debit POS',
     icon: <CreditCard className="w-4 h-4" />,
   },
   {
     id: 'apple_pay',
     label: 'Apple Pay',
-    subtitle: 'Safari ApplePaySession / POS',
-    rampMethod: 'APPLEPAY',
+    subtitle: 'Safari ApplePaySession / W3C Sheet',
     icon: <Smartphone className="w-4 h-4" />,
   },
 ];
 
 const QUICK_POS_AMOUNTS = ['25', '50', '100', '250', '500'];
 
-const CARD_BRANDS_BY_RAIL: Record<'apple_pay' | 'credit_card' | 'prepaid_card', string[]> = {
+const CARD_BRANDS_BY_RAIL: Record<
+  'apple_pay' | 'credit_card' | 'prepaid_card' | 'debit_direct',
+  string[]
+> = {
   credit_card: ['Visa', 'Mastercard', 'Amex', 'Discover'],
   prepaid_card: ['Prepaid Visa', 'Prepaid Mastercard', 'Reloadable Debit'],
+  debit_direct: ['Visa Debit', 'Mastercard Debit', 'Direct Debit Card'],
   apple_pay: ['Apple Pay (Visa)', 'Apple Pay (Mastercard)', 'Apple Pay (Amex)'],
 };
 
@@ -105,7 +117,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
 }) => {
   const [fiatCurrency, setFiatCurrency] = useState<FiatCurrency>('USD');
   const [amountStr, setAmountStr] = useState<string>('50');
-  const [selectedTender, setSelectedTender] = useState<PosTenderRail>('google_pay');
+  const [selectedTender, setSelectedTender] = useState<PosTenderRail>('credit_card');
   const [recipientWallet, setRecipientWallet] = useState<string>('');
 
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
@@ -127,6 +139,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
   const [terminalReference, setTerminalReference] = useState<string>('');
   const [authorizingCard, setAuthorizingCard] = useState(false);
   const [cardAuthError, setCardAuthError] = useState<string | null>(null);
+  const [w3cRunning, setW3cRunning] = useState(false);
 
   // Solana Pay QR Code
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
@@ -147,22 +160,18 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     [recipientWallet]
   );
 
-  const applePaySupported = useMemo(() => {
-    if (typeof window === 'undefined') return false;
-    const win = window as unknown as {
-      ApplePaySession?: { canMakePayments?: () => boolean };
-    };
-    try {
-      return Boolean(win.ApplePaySession?.canMakePayments?.());
-    } catch {
-      return false;
-    }
-  }, []);
+  const applePaySupported = useMemo(() => isApplePayAvailable(), []);
+  const w3cSupported = useMemo(() => isW3CPaymentRequestAvailable(), []);
 
   useEffect(() => {
     solramp
       .getGooglePayConfig()
-      .then((cfg) => setGooglePayConfig(cfg))
+      .then((cfg) => {
+        setGooglePayConfig(cfg);
+        if (cfg.configured) {
+          setSelectedTender((prev) => (prev === 'credit_card' ? 'google_pay' : prev));
+        }
+      })
       .catch(() => null);
   }, []);
 
@@ -194,13 +203,11 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    const rampMethod = POS_TENDER_META.find((t) => t.id === selectedTender)?.rampMethod;
     solramp
       .listNoApplicationProviders({
         wallet: walletValidation.valid ? recipientWallet.trim() : undefined,
         amount: Number.isFinite(parsedAmount) && parsedAmount > 0 ? parsedAmount : undefined,
         currency: fiatCurrency,
-        method: rampMethod,
       })
       .then((res) => {
         if (!cancelled) {
@@ -212,15 +219,16 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedTender, recipientWallet, walletValidation.valid, parsedAmount, fiatCurrency]);
+  }, [recipientWallet, walletValidation.valid, parsedAmount, fiatCurrency]);
 
   // Keep card brand synced when active order rail changes
   useEffect(() => {
     if (
       activeOrder &&
-      (activeOrder.paymentRail === 'credit_card' ||
+      (activeOrder.paymentRail === 'apple_pay' ||
+        activeOrder.paymentRail === 'credit_card' ||
         activeOrder.paymentRail === 'prepaid_card' ||
-        activeOrder.paymentRail === 'apple_pay')
+        activeOrder.paymentRail === 'debit_direct')
     ) {
       setCardBrand(CARD_BRANDS_BY_RAIL[activeOrder.paymentRail][0]);
       setTerminalReference(`POS-${activeOrder.referenceCode}`);
@@ -265,20 +273,19 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     setGooglePayError(null);
     setGooglePayProcessing(true);
     try {
-      await loadGooglePayScript();
-      const client = createGooglePaymentsClient();
-      const req = buildPaymentDataRequest({
+      const result = await solramp.googlePay.executeSheetAndPay({
         config: googlePayConfig,
-        totalPrice: activeOrder.fiatAmount.toFixed(2),
-        currencyCode: activeOrder.fiatCurrency,
-        referenceCode: activeOrder.referenceCode,
-      });
-      const paymentData = await client.loadPaymentData(req);
-      const result = await solramp.authorizeGooglePay({
         orderId: activeOrder.id,
-        paymentMethodData: paymentData.paymentMethodData,
+        fiatAmount: activeOrder.fiatAmount,
+        fiatCurrency: activeOrder.fiatCurrency,
+        referenceCode: activeOrder.referenceCode,
+        autoSettle: true,
+        operatorToken,
       });
       onOrderUpdated(result.order);
+      if (result.settled) {
+        await onRefreshHealth();
+      }
     } catch (err) {
       const msg =
         err && typeof err === 'object' && 'statusMessage' in err
@@ -292,7 +299,7 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     } finally {
       setGooglePayProcessing(false);
     }
-  }, [activeOrder, googlePayConfig, onOrderUpdated]);
+  }, [activeOrder, googlePayConfig, operatorToken, onOrderUpdated, onRefreshHealth]);
 
   useEffect(() => {
     if (
@@ -409,7 +416,8 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     if (
       activeOrder.paymentRail !== 'apple_pay' &&
       activeOrder.paymentRail !== 'credit_card' &&
-      activeOrder.paymentRail !== 'prepaid_card'
+      activeOrder.paymentRail !== 'prepaid_card' &&
+      activeOrder.paymentRail !== 'debit_direct'
     ) {
       return;
     }
@@ -422,14 +430,47 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
         cardBrand,
         last4: cardLast4.trim(),
         terminalReference: terminalReference.trim(),
+        autoSettle: Boolean(operatorToken),
+        operatorToken,
       });
       onOrderUpdated(res.order);
+      if (res.settled) await onRefreshHealth();
     } catch (err) {
       setCardAuthError(
         err instanceof Error ? err.message : 'POS authorization failed.'
       );
     } finally {
       setAuthorizingCard(false);
+    }
+  };
+
+  const handleLaunchApplePayW3C = async () => {
+    if (!activeOrder) return;
+    setCardAuthError(null);
+    setW3cRunning(true);
+    try {
+      const res = await launchW3CPaymentRequest({
+        label: `SolRamp POS (${activeOrder.solAmount.toFixed(6)} SOL)`,
+        amount: activeOrder.fiatAmount.toFixed(2),
+        currency: activeOrder.fiatCurrency,
+      });
+      const auth = await solramp.authorizePosCard({
+        orderId: activeOrder.id,
+        rail: 'apple_pay',
+        cardBrand: res.methodName.includes('apple') ? 'Apple Pay' : 'Browser Wallet',
+        last4: cardLast4.trim().length === 4 ? cardLast4.trim() : '0000',
+        terminalReference: `W3C-${res.requestId.slice(0, 24)}`,
+        autoSettle: Boolean(operatorToken),
+        operatorToken,
+      });
+      onOrderUpdated(auth.order);
+      if (auth.settled) await onRefreshHealth();
+    } catch (err) {
+      setCardAuthError(
+        err instanceof Error ? err.message : 'Apple Pay / W3C PaymentRequest unavailable.'
+      );
+    } finally {
+      setW3cRunning(false);
     }
   };
 
@@ -450,27 +491,11 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
     }
   };
 
-  const buildRampDirectCheckoutUrl = (order: OnrampOrder) => {
-    const meta = POS_TENDER_META.find((t) => t.id === order.paymentRail);
-    const qs = new URLSearchParams({
-      swapAsset: 'SOLANA_SOL',
-      defaultAsset: 'SOLANA_SOL',
-      fiatCurrency: order.fiatCurrency,
-      fiatValue: order.fiatAmount.toFixed(2),
-      userAddress: order.destinationWallet,
-      enabledFlows: 'ONRAMP',
-      defaultFlow: 'ONRAMP',
-    });
-    if (meta?.rampMethod) {
-      qs.set('paymentMethodType', meta.rampMethod);
-    }
-    return `https://app.rampnetwork.com/?${qs.toString()}`;
-  };
-
   const activeIsPosCardRail =
     activeOrder?.paymentRail === 'apple_pay' ||
     activeOrder?.paymentRail === 'credit_card' ||
-    activeOrder?.paymentRail === 'prepaid_card';
+    activeOrder?.paymentRail === 'prepaid_card' ||
+    activeOrder?.paymentRail === 'debit_direct';
 
   return (
     <div className="space-y-6">
@@ -570,14 +595,14 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
 
           <hr className="border-slate-200" />
 
-          {/* 4 Accepted POS Payment Tenders */}
+          {/* 5 Accepted POS Payment Tenders */}
           <div>
             <div className="flex items-center justify-between mb-3">
               <span className="text-sm font-medium text-slate-800">
-                Accepted POS Payment Method (4)
+                Accepted POS Payment Method (5)
               </span>
               <span className="text-xs text-slate-500">
-                Google Pay · Credit Card · Prepaid Card · Apple Pay
+                Google Pay · Credit Card · Prepaid Card · Direct Debit · Apple Pay
               </span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -758,24 +783,23 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                       <>
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-semibold text-slate-900">
-                            No-Application Google Pay POS
+                            Google Pay Merchant ID Setup
                           </span>
                           <span className="font-mono text-teal-700 font-medium">
-                            No Merchant KYB
+                            Use Card, Apple Pay or QR
                           </span>
                         </div>
                         <p className="text-xs text-slate-600 leading-relaxed">
-                          Test Google Pay is disabled. Charge customer via Ramp Network Google Pay or Mt Pelerin direct consumer link with zero merchant approval form:
+                          Add <code className="font-mono">GOOGLE_PAY_ENVIRONMENT=PRODUCTION</code>,{' '}
+                          <code className="font-mono">GOOGLE_PAY_MERCHANT_ID</code>, and an ECv2 keypair in Webhooks &amp; Secrets to charge Google Pay directly — or scan the <code className="font-mono">@solana/pay</code> QR below or switch to Credit Card / Apple Pay.
                         </p>
-                        <a
-                          href={`https://widget.mtpelerin.com/?net=solana_mainnet&bdc=SOL&bsc=${activeOrder.fiatCurrency}&bsa=${activeOrder.fiatAmount.toFixed(2)}&addr=${encodeURIComponent(activeOrder.destinationWallet)}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="w-full h-10 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center justify-center gap-2"
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTender('credit_card')}
+                          className="h-8 px-3 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium"
                         >
-                          Open Mt Pelerin Direct Google Pay / Card Link
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
+                          Switch POS Tender to Credit Card
+                        </button>
                       </>
                     )}
                   </div>
@@ -793,17 +817,41 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                         ? 'Apple Pay POS Authorization'
                         : activeOrder.paymentRail === 'prepaid_card'
                           ? 'Prepaid Card POS Authorization'
-                          : 'Credit Card POS Authorization'}
+                          : activeOrder.paymentRail === 'debit_direct'
+                            ? 'Direct Debit POS Authorization'
+                            : 'Credit Card POS Authorization'}
                     </span>
                     {activeOrder.paymentRail === 'apple_pay' && (
                       <span className="font-mono text-slate-600">
-                        {applePaySupported ? 'ApplePaySession Ready' : 'POS Trace / Ramp'}
+                        {applePaySupported
+                          ? 'ApplePaySession Ready'
+                          : w3cSupported
+                            ? 'W3C PaymentRequest Ready'
+                            : 'POS Trace'}
                       </span>
                     )}
                   </div>
 
+                  {activeOrder.paymentRail === 'apple_pay' && (
+                    <button
+                      type="button"
+                      onClick={handleLaunchApplePayW3C}
+                      disabled={w3cRunning}
+                      className="w-full h-10 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center justify-center gap-2"
+                    >
+                      {w3cRunning ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          Opening Apple Pay / W3C Sheet...
+                        </>
+                      ) : (
+                        'Launch Apple Pay / W3C Payment Sheet'
+                      )}
+                    </button>
+                  )}
+
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    Record tokenized POS terminal confirmation (never collects raw card numbers or CVV), or launch Ramp consumer checkout below.
+                    Record tokenized POS terminal confirmation (never collects raw card numbers or CVV).
                   </p>
 
                   <div className="grid grid-cols-2 gap-3">
@@ -817,7 +865,11 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                         className="w-full h-9 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
                       >
                         {CARD_BRANDS_BY_RAIL[
-                          activeOrder.paymentRail as 'apple_pay' | 'credit_card' | 'prepaid_card'
+                          activeOrder.paymentRail as
+                            | 'apple_pay'
+                            | 'credit_card'
+                            | 'prepaid_card'
+                            | 'debit_direct'
                         ].map((brand) => (
                           <option key={brand} value={brand}>
                             {brand}
@@ -880,22 +932,6 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                     )}
                   </button>
                 </form>
-              )}
-
-              {/* Live Consumer Checkout Option via @ramp-network/ramp-instant-sdk rail */}
-              {activeOrder.status === 'awaiting_payment' && (
-                <a
-                  href={buildRampDirectCheckoutUrl(activeOrder)}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="w-full h-10 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-medium flex items-center justify-center gap-2"
-                >
-                  Open Live Consumer Checkout (Ramp ·{' '}
-                  {POS_TENDER_META.find((t) => t.id === activeOrder.paymentRail)?.label ||
-                    activeOrder.paymentInstructions.railName}
-                  )
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
               )}
 
               {/* Ready to Settle On-Chain */}
@@ -1029,30 +1065,30 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
       </div>
     </div>
 
-    {/* Free No-Application Onramp & POS Services Lookup */}
+    {/* Self-Owned Mainnet Package & Protocol Modules Lookup */}
     <div className="bg-white border border-slate-200 rounded-xl">
       <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h3 className="text-base font-semibold text-slate-900">
-            Free No-Application Onramp &amp; POS Services (API &amp; SDK Lookup)
+            Self-Owned Mainnet Onramp Package Modules
           </h3>
           <p className="text-xs text-slate-600 mt-0.5">
-            Live from <span className="font-mono">GET /api/v1/onramp-providers/no-application</span> · Zero Coinbase or Stripe SDKs
+            Live from <span className="font-mono">GET /api/v1/onramp-providers/no-application</span> · Zero third-party onramp packages
           </p>
         </div>
         <span className="text-xs font-mono text-teal-700 font-medium">
-          0 Merchant Applications Required
+          100% Self-Hosted (@solramp/sdk)
         </span>
       </div>
 
       {providerRealityNote && (
         <div className="mx-6 mt-5 p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 leading-relaxed">
-          <strong className="text-slate-900">100% Transparent Payment Network Rule:</strong>{' '}
+          <strong className="text-slate-900">Self-Owned Mainnet Architecture:</strong>{' '}
           {providerRealityNote}
         </div>
       )}
 
-      <div className="p-6 grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="p-6 grid grid-cols-1 md:grid-cols-2 gap-4">
         {noAppProviders.map((provider) => (
           <div
             key={provider.id}
@@ -1076,29 +1112,48 @@ export const PosTerminalView: React.FC<PosTerminalViewProps> = ({
                   {provider.supportedMethods.join(', ')}
                 </div>
                 <div>
-                  <span className="text-slate-700 font-medium">Merchant App:</span>{' '}
-                  None required · API key optional
+                  <span className="text-slate-700 font-medium">Solana:</span>{' '}
+                  {provider.solanaSupport}
                 </div>
               </div>
             </div>
 
-            {provider.checkoutUrl ? (
-              <a
-                href={provider.checkoutUrl}
-                target={provider.id === 'solana_pay' ? undefined : '_blank'}
-                rel={provider.id === 'solana_pay' ? undefined : 'noreferrer'}
-                className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-xs font-medium inline-flex items-center justify-center gap-1.5"
-              >
-                {provider.id === 'solana_pay'
-                  ? 'Launch @solana/pay URI'
-                  : 'Open Direct Checkout'}
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-            ) : (
-              <span className="text-[11px] font-mono text-slate-500">
-                Paste recipient wallet above to build live URI
-              </span>
+            {provider.npmPackage && (
+              <p className="text-[11px] font-mono text-slate-600">
+                package: {provider.npmPackage} · Self-Owned / Permissionless
+              </p>
             )}
+
+            <div className="flex items-center gap-2">
+              {provider.githubUrl && (
+                <a
+                  href={provider.githubUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-medium inline-flex items-center justify-center gap-1"
+                >
+                  Solana Foundation Repo
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+              {provider.checkoutUrl ? (
+                <a
+                  href={provider.checkoutUrl}
+                  className="flex-1 h-9 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-xs font-medium inline-flex items-center justify-center gap-1.5"
+                >
+                  Launch @solana/pay URI
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              ) : (
+                <span className="text-[11px] font-mono text-slate-500">
+                  {provider.id === 'solramp_p2p'
+                    ? 'Active in Free P2P Onramp tab'
+                    : provider.id === 'solana_pay'
+                      ? 'Paste recipient wallet above to build live URI'
+                      : 'Active in local @solramp/sdk'}
+                </span>
+              )}
+            </div>
           </div>
         ))}
       </div>

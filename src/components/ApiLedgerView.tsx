@@ -54,7 +54,14 @@ const API_ENDPOINTS = [
     path: '/api/v1/onramp-providers/no-application',
     auth: 'Public',
     description:
-      'Looks up free no-application onramp & POS payment providers/SDKs (@solana/pay, Ramp Network, Mt Pelerin) with live checkout links.',
+      'Returns self-owned Mainnet package modules (@solramp/sdk/server MainnetOnrampEngine, Google Pay ECv2, FreeP2POnrampEngine, @solana/pay) and the 4-step build blueprint.',
+  },
+  {
+    method: 'GET',
+    path: '/api/v1/github-packages/lookup?rail=all&live=true',
+    auth: 'Public',
+    description:
+      'Looks up verified open-source GitHub SDKs and APIs across all accepted payment services (Google Pay, Apple Pay, Cards, ACH/FedNow, SEPA, Wire, P2P, @solana/pay) excluding website and company onramp packages.',
   },
   {
     method: 'POST',
@@ -72,6 +79,27 @@ const API_ENDPOINTS = [
   },
   {
     method: 'POST',
+    path: '/api/v1/google-pay/direct/pay',
+    auth: 'Public (PRODUCTION ECv2)',
+    description:
+      'Dedicated Google Pay Direct Payment API: creates or authorizes an order, decrypts ECv2 tokens in Node.js (P-256 + HKDF + AES-256-CTR), and settles SOL on-chain when verified & funded.',
+  },
+  {
+    method: 'POST',
+    path: '/api/v1/google-pay/direct/verify-token',
+    auth: 'Public',
+    description:
+      'Validates a Google Pay PRODUCTION ECv2 token envelope and executes real Node.js ECIES decryption without mutating orders.',
+  },
+  {
+    method: 'POST',
+    path: '/api/v1/payments/direct',
+    auth: 'Public / Operator Bearer',
+    description:
+      'Unified direct multi-rail payment endpoint creating and authorizing orders across all 9 accepted payment services (Google Pay, Apple Pay, Cards, Direct Debit, FedNow/ACH, SEPA, Wire, P2P).',
+  },
+  {
+    method: 'POST',
     path: '/api/v1/processors/google-pay/authorize',
     auth: 'Public',
     description:
@@ -82,7 +110,7 @@ const API_ENDPOINTS = [
     path: '/api/v1/processors/pos-card/authorize',
     auth: 'Public',
     description:
-      'Records tokenized POS approval (card brand, last4 suffix, approval code) for Credit Card, Prepaid Card, or Apple Pay POS orders.',
+      'Records tokenized POS approval (card brand, last4 suffix, approval code) for Credit Card, Prepaid Card, Direct Debit, or Apple Pay POS orders.',
   },
   {
     method: 'POST',
@@ -111,6 +139,20 @@ const API_ENDPOINTS = [
     auth: 'HMAC-SHA256 + Replay + Idempotency',
     description:
       'Confirmation pay POST verified with X-SolRamp-Signature (t=<unix>,v1=<hmac>) and X-Idempotency-Key that triggers real on-chain SOL delivery.',
+  },
+  {
+    method: 'GET / POST',
+    path: '/api/v1/p2p/offers & /api/v1/p2p/orders',
+    auth: 'Public (Release: Verified Tx or Operator)',
+    description:
+      'Self-hosted non-custodial P2P onramp routes for FreeP2POnrampEngine (Zelle, Revolut, SEPA Instant, Cash App, Wire, Cash).',
+  },
+  {
+    method: 'POST',
+    path: '/api/v1/operator/google-pay/generate-ecv2-key',
+    auth: 'Operator Bearer',
+    description:
+      'Generates a real NIST P-256 (prime256v1) ECv2 public/private keypair for Google Pay PRODUCTION DIRECT tokenization.',
   },
 ];
 

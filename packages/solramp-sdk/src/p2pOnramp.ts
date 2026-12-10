@@ -8,12 +8,12 @@ export type P2PPaymentMethodId =
   | 'sepa_instant'
   | 'cash_app'
   | 'direct_bank'
-  | 'in_person_cash';
+  | 'faster_payments';
 
 export interface P2PPaymentMethodInfo {
   id: P2PPaymentMethodId;
   name: string;
-  category: 'Instant Bank' | 'Mobile P2P' | 'Local / Cash';
+  category: 'Instant Bank' | 'Mobile P2P';
   supportedCurrencies: FiatCurrency[];
   typicalSpeed: string;
   notes: string;
@@ -26,7 +26,7 @@ export const P2P_PAYMENT_METHODS: P2PPaymentMethodInfo[] = [
     category: 'Mobile P2P',
     supportedCurrencies: ['USD'],
     typicalSpeed: '< 2 minutes',
-    notes: 'Direct US bank-to-bank instant transfer via email or phone number. No fees, no corporate intermediary.',
+    notes: 'Direct US bank-to-bank instant transfer via email or phone number. Online payment network only.',
   },
   {
     id: 'revolut',
@@ -34,7 +34,7 @@ export const P2P_PAYMENT_METHODS: P2PPaymentMethodInfo[] = [
     category: 'Mobile P2P',
     supportedCurrencies: ['USD', 'EUR', 'GBP'],
     typicalSpeed: 'Instant',
-    notes: 'Instant cross-border peer-to-peer fiat transfer with zero markup between Revolut handles.',
+    notes: 'Instant cross-border online peer-to-peer fiat transfer with zero markup between Revolut handles.',
   },
   {
     id: 'sepa_instant',
@@ -50,7 +50,7 @@ export const P2P_PAYMENT_METHODS: P2PPaymentMethodInfo[] = [
     category: 'Mobile P2P',
     supportedCurrencies: ['USD', 'GBP'],
     typicalSpeed: '< 1 minute',
-    notes: 'Instant direct transfer via $cashtag without corporate onramp approval.',
+    notes: 'Instant direct online transfer via $cashtag without corporate onramp approval.',
   },
   {
     id: 'direct_bank',
@@ -61,12 +61,12 @@ export const P2P_PAYMENT_METHODS: P2PPaymentMethodInfo[] = [
     notes: 'High-limit bank account transfer matched by transaction reference code.',
   },
   {
-    id: 'in_person_cash',
-    name: 'In-Person Cash / Local POS',
-    category: 'Local / Cash',
-    supportedCurrencies: ['USD', 'EUR', 'GBP'],
-    typicalSpeed: 'Instant at handover',
-    notes: 'Physical cash handover verified with on-chain @solana/pay transfer upon receipt.',
+    id: 'faster_payments',
+    name: 'UK Faster Payments / Instant Bank',
+    category: 'Instant Bank',
+    supportedCurrencies: ['GBP', 'USD', 'EUR'],
+    typicalSpeed: 'Instant (< 60s)',
+    notes: 'Real-time online bank-to-bank payment network settlement verified with @solana/pay delivery. Offline payments disallowed.',
   },
 ];
 
@@ -126,13 +126,21 @@ export interface CreateP2POrderInput {
 
 /**
  * Free P2P Non-Custodial Onramp Client
- * No sales rep, no commercial company contract, no business API keys.
+ * Online-only payment networks; zero offline mode, zero sales reps, zero commercial onramp contracts.
  */
 export class FreeP2POnrampEngine {
   private readonly baseUrl: string;
 
   constructor(baseUrl: string = '') {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
+  }
+
+  private assertOnlineNetwork(): void {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error(
+        'Payment network is offline. SolRamp never processes P2P or fiat payments offline.'
+      );
+    }
   }
 
   async listOffers(currency?: FiatCurrency): Promise<P2POffer[]> {
@@ -146,6 +154,7 @@ export class FreeP2POnrampEngine {
   }
 
   async createOffer(input: CreateP2POfferInput): Promise<P2POffer> {
+    this.assertOnlineNetwork();
     const check = validateSolanaAddress(input.sellerWallet);
     if (!check.valid) {
       throw new Error('Invalid seller Solana wallet address.');
@@ -163,6 +172,7 @@ export class FreeP2POnrampEngine {
   }
 
   async createOrder(input: CreateP2POrderInput): Promise<P2POrder> {
+    this.assertOnlineNetwork();
     const check = validateSolanaAddress(input.buyerWallet);
     if (!check.valid) {
       throw new Error('Invalid buyer Solana destination address.');
@@ -179,7 +189,17 @@ export class FreeP2POnrampEngine {
     return res.json();
   }
 
+  async listOrders(): Promise<P2POrder[]> {
+    const res = await fetch(`${this.baseUrl}/api/v1/p2p/orders`);
+    if (!res.ok) {
+      throw new Error(`Failed to list P2P orders: ${res.statusText}`);
+    }
+    const data = await res.json();
+    return data.orders;
+  }
+
   async confirmPayment(orderId: string, paymentRef: string): Promise<P2POrder> {
+    this.assertOnlineNetwork();
     const res = await fetch(`${this.baseUrl}/api/v1/p2p/orders/${encodeURIComponent(orderId)}/confirm-payment`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -192,7 +212,12 @@ export class FreeP2POnrampEngine {
     return res.json();
   }
 
-  async releaseSol(orderId: string, operatorToken?: string): Promise<P2POrder> {
+  async releaseSol(
+    orderId: string,
+    operatorToken?: string,
+    txSignature?: string
+  ): Promise<P2POrder> {
+    this.assertOnlineNetwork();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (operatorToken) {
       headers.Authorization = `Bearer ${operatorToken}`;
@@ -200,6 +225,7 @@ export class FreeP2POnrampEngine {
     const res = await fetch(`${this.baseUrl}/api/v1/p2p/orders/${encodeURIComponent(orderId)}/release`, {
       method: 'POST',
       headers,
+      body: JSON.stringify(txSignature ? { txSignature } : {}),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));

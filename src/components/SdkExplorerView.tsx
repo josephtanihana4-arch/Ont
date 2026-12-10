@@ -7,7 +7,10 @@ import {
   Play,
   Terminal,
 } from 'lucide-react';
-import type { FiatCurrency } from '@/packages/solramp-sdk/src/index';
+import type {
+  FiatCurrency,
+  PaymentRailId,
+} from '@/packages/solramp-sdk/src/index';
 import { solramp } from '@/src/lib/sdkInstance';
 
 type SdkMethodKey =
@@ -15,69 +18,67 @@ type SdkMethodKey =
   | 'getQuote'
   | 'getPaymentRails'
   | 'listNoApplicationProviders'
+  | 'lookupGitHubPaymentPackages'
   | 'inspectWallet';
 
 const INSTALL_SNIPPET = `import { SolRampClient, validateSolanaAddress } from '@solramp/sdk';
 
-// Initialize directly against your own API & Solana RPC (no Coinbase/Stripe SDKs)
+// Initialize self-owned client against your own API & Solana RPC
 const solramp = new SolRampClient({
   apiBaseUrl: window.location.origin,
-  cluster: 'mainnet-beta', // or 'devnet'
+  cluster: 'mainnet-beta',
 });
 
-// 1. Verify recipient address directly with @solana/web3.js
-const check = validateSolanaAddress('7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU');
-
-// 2. Fetch live zero-fee quote (0.00% fee, $0.00 spread)
-const quote = await solramp.getQuote({
-  fiatAmount: 100,
-  fiatCurrency: 'USD',
-});
-
-// 3. Create direct multi-rail purchase order
-const order = await solramp.createOrder({
+// 1. Google Pay PRODUCTION Direct Checkout (ECv2 P-256)
+const gpConfig = await solramp.googlePay.getConfig();
+const result = await solramp.googlePay.executeSheetAndPay({
+  config: gpConfig,
   destinationWallet: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU',
   fiatAmount: 100,
   fiatCurrency: 'USD',
-  paymentRail: 'bank_ach',
-});`;
+  referenceCode: 'SR-DIRECT-100',
+});
 
-const BLOCKCHAIN_CONNECTOR_SNIPPET = `import {
-  generateSolanaTreasuryKeypair,
-  createSolanaPayUrl,
-} from '@solramp/sdk';
+// 2. Or submit any of the 9 accepted payment rails directly
+const quote = await solramp.getQuote({ fiatAmount: 100, fiatCurrency: 'USD' });`;
+
+const BLOCKCHAIN_CONNECTOR_SNIPPET = `import { createSolanaPayUrl, generateSolanaTreasuryKeypair } from '@solramp/sdk';
 import {
-  PublicKey,
-  SystemProgram,
-  Transaction,
-  sendAndConfirmTransaction,
-} from '@solana/web3.js';
+  MainnetOnrampEngine,
+  verifyAndDecryptGooglePayEcV2Token,
+} from '@solramp/sdk/server';
 
-// Generate a Solana treasury secret keypair in package (or run: npm run keygen)
-const { publicKey, secretKeyBase58 } = await generateSolanaTreasuryKeypair();
+// 1. Initialize your own Solana Mainnet-Beta settlement engine (zero 3rd-party onramps)
+const engine = new MainnetOnrampEngine({
+  cluster: 'mainnet-beta',
+  rpcUrl: process.env.SOLANA_RPC_URL,
+});
 
-// Encode a @solana/pay POS QR URI
+// 2. Verify & decrypt incoming Google Pay PRODUCTION ECv2 token on server
+const gpay = verifyAndDecryptGooglePayEcV2Token(
+  paymentMethodData.tokenizationData.token,
+  process.env.GOOGLE_PAY_DIRECT_PRIVATE_KEY
+);
+
+// 3. Encode a @solana/pay POS QR URI or settle directly on Mainnet-Beta
 const solanaPayUri = createSolanaPayUrl({
   recipient: order.destinationWallet,
   amountSol: order.solAmount,
-  label: 'SolRamp POS',
+  label: 'SolRamp Mainnet POS',
   memo: order.referenceCode,
 });
-
-// Server-side direct settlement from treasury
-const tx = new Transaction().add(
-  SystemProgram.transfer({
-    fromPubkey: treasuryKeypair.publicKey,
-    toPubkey: new PublicKey(order.destinationWallet),
-    lamports: order.lamports,
-  })
-);
-const signature = await sendAndConfirmTransaction(solanaConnection, tx, [treasuryKeypair]);`;
+const settlement = await engine.settleTransfer({
+  treasuryKeypair,
+  destinationWallet: order.destinationWallet,
+  lamports: order.lamports,
+});`;
 
 export const SdkExplorerView: React.FC = () => {
   const [selectedMethod, setSelectedMethod] = useState<SdkMethodKey>('getQuote');
   const [quoteAmount, setQuoteAmount] = useState<string>('150');
   const [quoteCurrency, setQuoteCurrency] = useState<FiatCurrency>('USD');
+  const [lookupRail, setLookupRail] = useState<PaymentRailId | 'solana_pay' | 'all'>('all');
+  const [searchGitHubLive, setSearchGitHubLive] = useState<boolean>(true);
   const [walletAddress, setWalletAddress] = useState<string>(
     '11111111111111111111111111111111'
   );
@@ -109,6 +110,12 @@ export const SdkExplorerView: React.FC = () => {
           wallet: walletAddress,
           amount: Number(quoteAmount) || 100,
           currency: quoteCurrency,
+        });
+      } else if (selectedMethod === 'lookupGitHubPaymentPackages') {
+        result = await solramp.lookupGitHubPaymentPackages({
+          rail: lookupRail,
+          live: true,
+          searchGitHub: searchGitHubLive,
         });
       } else {
         result = await solramp.inspectWallet(walletAddress);
@@ -156,6 +163,7 @@ export const SdkExplorerView: React.FC = () => {
                   [
                     { key: 'getQuote', label: 'solramp.getQuote()' },
                     { key: 'listNoApplicationProviders', label: 'solramp.listNoApplicationProviders()' },
+                    { key: 'lookupGitHubPaymentPackages', label: 'solramp.lookupGitHubPaymentPackages()' },
                     { key: 'getHealth', label: 'solramp.getHealth()' },
                     { key: 'getPaymentRails', label: 'solramp.getPaymentRails()' },
                     { key: 'inspectWallet', label: 'solramp.inspectWallet()' },
@@ -204,6 +212,44 @@ export const SdkExplorerView: React.FC = () => {
                     <option value="GBP">GBP</option>
                   </select>
                 </div>
+              </div>
+            )}
+
+            {selectedMethod === 'lookupGitHubPaymentPackages' && (
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Accepted Payment Service Rail
+                  </label>
+                  <select
+                    value={lookupRail}
+                    onChange={(e) =>
+                      setLookupRail(e.target.value as PaymentRailId | 'solana_pay' | 'all')
+                    }
+                    className="w-full h-10 px-3 rounded-lg border border-slate-300 text-sm bg-white"
+                  >
+                    <option value="all">all (All Accepted Payment Rails)</option>
+                    <option value="google_pay">google_pay</option>
+                    <option value="apple_pay">apple_pay</option>
+                    <option value="credit_card">credit_card</option>
+                    <option value="prepaid_card">prepaid_card</option>
+                    <option value="debit_direct">debit_direct</option>
+                    <option value="bank_ach">bank_ach</option>
+                    <option value="sepa_instant">sepa_instant</option>
+                    <option value="wire_transfer">wire_transfer</option>
+                    <option value="p2p_instant">p2p_instant</option>
+                    <option value="solana_pay">solana_pay</option>
+                  </select>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={searchGitHubLive}
+                    onChange={(e) => setSearchGitHubLive(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-700"
+                  />
+                  Search live GitHub API (zero company/website repos)
+                </label>
               </div>
             )}
 

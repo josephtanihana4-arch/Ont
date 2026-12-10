@@ -11,6 +11,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  Smartphone,
   Webhook,
 } from 'lucide-react';
 import type {
@@ -115,6 +116,14 @@ export const WebhooksComplianceView: React.FC<WebhooksComplianceViewProps> = ({
     null
   );
   const [revealedApiKey, setRevealedApiKey] = useState<string | null>(null);
+  const [generatedEcV2Key, setGeneratedEcV2Key] = useState<{
+    publicKeyBase64: string;
+    privateKeyPem: string;
+    fingerprint: string;
+    activatedOnServer: boolean;
+    envOverrideActive: boolean;
+  } | null>(null);
+  const [generatingEcKey, setGeneratingEcKey] = useState(false);
   const [secretActionError, setSecretActionError] = useState<string | null>(null);
 
   const [events, setEvents] = useState<WebhookEventRecord[]>([]);
@@ -246,6 +255,43 @@ export const WebhooksComplianceView: React.FC<WebhooksComplianceViewProps> = ({
       setSecretActionError(
         err instanceof Error ? err.message : 'Failed to rotate API key.'
       );
+    }
+  };
+
+  const handleGenerateGooglePayEcKey = async () => {
+    if (!operatorToken) return;
+    setSecretActionError(null);
+    setGeneratingEcKey(true);
+    try {
+      const res = await fetch('/api/v1/operator/google-pay/generate-ecv2-key', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${operatorToken}` },
+      });
+      const data = (await res.json()) as {
+        publicKeyBase64?: string;
+        privateKeyPem?: string;
+        fingerprint?: string;
+        activatedOnServer?: boolean;
+        envOverrideActive?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.publicKeyBase64 || !data.privateKeyPem) {
+        throw new Error(data.error || 'Failed to generate Google Pay ECv2 keypair.');
+      }
+      setGeneratedEcV2Key({
+        publicKeyBase64: data.publicKeyBase64,
+        privateKeyPem: data.privateKeyPem,
+        fingerprint: data.fingerprint || '',
+        activatedOnServer: Boolean(data.activatedOnServer),
+        envOverrideActive: Boolean(data.envOverrideActive),
+      });
+      await loadOperatorWebhookData();
+    } catch (err) {
+      setSecretActionError(
+        err instanceof Error ? err.message : 'Failed to generate ECv2 keypair.'
+      );
+    } finally {
+      setGeneratingEcKey(false);
     }
   };
 
@@ -507,6 +553,129 @@ export const WebhooksComplianceView: React.FC<WebhooksComplianceViewProps> = ({
             {secretActionError}
           </div>
         )}
+      </div>
+
+      {/* Google Pay Production API & ECv2 Cryptographic Key (No TEST / No Simulation) */}
+      <div className="bg-white border border-slate-200 rounded-xl">
+        <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+              <Smartphone className="w-4 h-4 text-teal-700" />
+              Google Pay Production API &amp; ECv2 Key (No Test / No Simulation)
+            </h3>
+            <p className="text-xs text-slate-600 mt-0.5">
+              Strictly enforces <code className="font-mono">environment: &apos;PRODUCTION&apos;</code> via{' '}
+              <code className="font-mono">pay.google.com/gp/p/js/pay.js</code> — TEST environment and simulated tokens are rejected.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleGenerateGooglePayEcKey}
+            disabled={generatingEcKey}
+            className="h-9 px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center gap-2 whitespace-nowrap"
+          >
+            {generatingEcKey ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <KeyRound className="w-3.5 h-3.5" />
+            )}
+            Generate ECv2 P-256 Keypair
+          </button>
+        </div>
+
+        <div className="p-6 space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+            <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+              <span className="text-slate-500">Processor Environment</span>
+              <p className="font-mono font-semibold text-slate-900">
+                {secretsStatus?.googlePay.configured
+                  ? 'PRODUCTION (Active)'
+                  : 'DISABLED (No TEST fallback)'}
+              </p>
+              <p className="text-slate-500">
+                Requires <code className="font-mono">GOOGLE_PAY_ENVIRONMENT=PRODUCTION</code> &amp;{' '}
+                <code className="font-mono">GOOGLE_PAY_MERCHANT_ID</code>
+              </p>
+            </div>
+            <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+              <span className="text-slate-500">Tokenization &amp; Key Source</span>
+              <p className="font-mono font-semibold text-slate-900">
+                {secretsStatus?.googlePay.tokenizationType || 'DIRECT'} ·{' '}
+                {secretsStatus?.googlePay.directKeySource || 'unconfigured'}
+              </p>
+              <p className="text-slate-500 font-mono truncate">
+                {secretsStatus?.googlePay.directPublicKey
+                  ? `ECv2 Pub: ${secretsStatus.googlePay.directPublicKey.slice(0, 18)}...`
+                  : 'Generate ECv2 P-256 keypair or set Gateway'}
+              </p>
+            </div>
+            <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+              <span className="text-slate-500">ECv2 Decryption Private Key</span>
+              <p className="font-mono font-semibold text-slate-900">
+                {secretsStatus?.googlePay.directPrivateKeyConfigured
+                  ? 'Configured (Server-Only)'
+                  : 'Unset'}
+              </p>
+              <p className="text-slate-500">
+                Set <code className="font-mono">GOOGLE_PAY_DIRECT_PRIVATE_KEY</code> in Secrets
+              </p>
+            </div>
+          </div>
+
+          {generatedEcV2Key && (
+            <div className="p-4 rounded-lg bg-teal-50 border border-teal-200 space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-teal-900">
+                  Generated Real NIST P-256 (prime256v1) ECv2 Keypair · Fingerprint {generatedEcV2Key.fingerprint}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setGeneratedEcV2Key(null)}
+                  className="text-teal-800 hover:underline font-medium"
+                >
+                  Dismiss
+                </button>
+              </div>
+              <p className="text-teal-900 leading-relaxed">
+                Register the uncompressed 65-byte <code className="font-mono">GOOGLE_PAY_DIRECT_PUBLIC_KEY</code> in Google Pay &amp; Wallet Console (or Payments Merchant API), and store both keys plus <code className="font-mono">GOOGLE_PAY_ENVIRONMENT=PRODUCTION</code> and <code className="font-mono">GOOGLE_PAY_MERCHANT_ID</code> in Secrets.
+              </p>
+              <div className="space-y-2">
+                <div className="p-2.5 rounded-md bg-white border border-teal-200 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-slate-500">GOOGLE_PAY_DIRECT_PUBLIC_KEY (Base64 ECv2)</div>
+                    <code className="font-mono text-slate-900 break-all">
+                      {generatedEcV2Key.publicKeyBase64}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('gpaypub', generatedEcV2Key.publicKeyBase64)}
+                    className="h-8 px-2.5 rounded-md bg-slate-900 text-white inline-flex items-center gap-1 shrink-0"
+                  >
+                    <Copy className="w-3 h-3" />
+                    {copiedTag === 'gpaypub' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <div className="p-2.5 rounded-md bg-white border border-teal-200 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-slate-500">GOOGLE_PAY_DIRECT_PRIVATE_KEY (PKCS8 PEM)</div>
+                    <code className="font-mono text-slate-900 break-all whitespace-pre-wrap">
+                      {generatedEcV2Key.privateKeyPem}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('gpaypriv', generatedEcV2Key.privateKeyPem)}
+                    className="h-8 px-2.5 rounded-md bg-slate-900 text-white inline-flex items-center gap-1 shrink-0"
+                  >
+                    <Copy className="w-3 h-3" />
+                    {copiedTag === 'gpaypriv' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Confirmation Pay POST Runner & Order Lookup */}

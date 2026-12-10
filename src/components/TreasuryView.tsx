@@ -196,7 +196,7 @@ export const TreasuryView: React.FC<TreasuryViewProps> = ({
         secretKeyBase58: data.secretKeyBase58,
         activatedOnServer: Boolean(data.activatedOnServer),
         envOverrideActive: Boolean(data.envOverrideActive),
-        cluster: data.cluster || 'devnet',
+        cluster: data.cluster || 'mainnet-beta',
         airdropExplorerUrl: data.airdropExplorerUrl ?? null,
         airdropError: data.airdropError ?? null,
       });

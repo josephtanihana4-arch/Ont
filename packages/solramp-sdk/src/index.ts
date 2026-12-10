@@ -1,17 +1,21 @@
-export {export {
-  P2P_PAYMENT_METHODS,
-  FreeP2POnrampEngine,
-  type P2POffer,
-  type P2POrder,
-  type P2PPaymentMethodId,
-  type P2PPaymentMethodInfo,
-  type CreateP2POfferInput,
-  type CreateP2POrderInput,
-} from './p2pOnramp';
+export {
   PAYMENT_RAILS,
   SolRampApiError,
   SolRampClient,
 } from './client';
+export {
+  GooglePayDirectSdk,
+  buildIsReadyToPayRequest,
+  buildPaymentDataRequest,
+  createGooglePaymentsClient,
+  isApplePayAvailable,
+  isW3CPaymentRequestAvailable,
+  launchW3CPaymentRequest,
+  loadGooglePayScript,
+  type GooglePayDirectPayResult,
+  type GooglePayPaymentData,
+  type GooglePayTokenVerificationResult,
+} from './googlePay';
 export {
   buildAddressExplorerUrl,
   buildExplorerUrl,
@@ -24,15 +28,23 @@ export {
   validateSolanaAddress,
 } from './solana';
 export type {
+  CoinbaseOnrampSessionResponse,
+  CompanyOnrampLookupResponse,
+  CompanyOnrampPackage,
   CreateOrderInput,
+  DirectPaymentRailInput,
+  DirectPaymentRailResult,
   FiatCurrency,
   GeneratedTreasuryKeypair,
+  GitHubPackageLookupResponse,
+  GitHubPaymentServicePackage,
   GooglePayAuthorizationSummary,
   GooglePayProcessorConfig,
   NoApplicationOnrampProvider,
   OnChainSignatureSummary,
   OnrampOrder,
   OrderStatus,
+  OwnOnrampBlueprintStep,
   PaymentInstructions,
   PaymentRailId,
   PaymentRailInfo,
@@ -41,6 +53,11 @@ export type {
   SolRampClientConfig,
   SolanaCluster,
   SolanaNetworkHealth,
+  StripeOnrampConfig,
+  StripeOnrampSessionResponse,
+  CreateStripeSessionParams,
+  ThirdPartyOnrampLookupResponse,
+  ThirdPartyOnrampPackage,
   WalletInspectResult,
   WebhookEventRecord,
 } from './types';
